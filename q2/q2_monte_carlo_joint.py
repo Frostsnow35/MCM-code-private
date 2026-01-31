@@ -55,6 +55,7 @@ class Q2StochasticParams:
     se_availability_mean: float
     se_availability_sigma: float
     scrub_cost_factor: float
+    cable_disturb_k: float
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,7 @@ def _simulate_one_trial(
         if se_derate_by_year is not None:
             extra = float(se_derate_by_year.get(int(year), 1.0))
             se_avail = _clamp(se_avail * extra, 0.0, 1.0)
+        se_avail = _clamp(se_avail * float(params.cable_disturb_k), 0.0, 1.0)
         se_delivered = float(planned_se_tpy * se_avail)
 
         attempted = int(rng.binomial(int(planned_flights), float(params.p_go))) if planned_flights > 0 else 0
@@ -567,6 +569,7 @@ def main() -> int:
     parser.add_argument("--se-availability", type=float, default=0.95)
     parser.add_argument("--se-availability-sigma", type=float, default=0.02)
     parser.add_argument("--scrub-cost-factor", type=float, default=0.0)
+    parser.add_argument("--cable-k", type=float, default=0.92)
 
     parser.add_argument("--se-derate-csv", type=str, default=None)
 
@@ -596,6 +599,7 @@ def main() -> int:
         se_availability_mean=_clamp(float(args.se_availability), 0.0, 1.0),
         se_availability_sigma=float(max(0.0, float(args.se_availability_sigma))),
         scrub_cost_factor=float(max(0.0, float(args.scrub_cost_factor))),
+        cable_disturb_k=_clamp(float(args.cable_k), 0.0, 1.0),
     )
 
     deterministic_npv = float(calculate_npv(float(target_t)))
@@ -672,7 +676,7 @@ def main() -> int:
         print(f"Baseline (from Q1-opt or given): T={float(target_t):.6f}y  overbook={float(args.rocket_overbook_factor):.3f}")
         print(f"Knee Strategy: T={float(knee_strategy.target_t_years):.6f}y  overbook={float(knee_strategy.rocket_overbook_factor):.3f}")
         print(f"Tail alpha: {float(args.alpha):.3f}  Trials per strategy: {int(args.trials_per_strategy)}  Knee trials: {int(args.knee_trials)}")
-        print(f"p_go: {params.p_go}  p_success: {params.p_success}  se_availability_mean: {params.se_availability_mean}  se_availability_sigma: {params.se_availability_sigma}")
+        print(f"p_go: {params.p_go}  p_success: {params.p_success}  se_availability_mean: {params.se_availability_mean}  se_availability_sigma: {params.se_availability_sigma}  cable_k: {params.cable_disturb_k}")
         print(f"Timeline summary: {years_summary}")
         print(f"NPV summary (USD): {npv_summary}")
         print(f"Corr(years, npv): {corr:.6f}")
@@ -712,7 +716,7 @@ def main() -> int:
     print(f"Rocket overbook factor: {float(args.rocket_overbook_factor):.3f}")
     print(f"Deterministic NPV (B USD): {float(deterministic_npv) / 1e9:.6f}")
     print(f"Trials: {int(args.trials)}  Seed: {int(args.seed)}")
-    print(f"p_go: {params.p_go}  p_success: {params.p_success}  se_availability_mean: {params.se_availability_mean}  se_availability_sigma: {params.se_availability_sigma}")
+    print(f"p_go: {params.p_go}  p_success: {params.p_success}  se_availability_mean: {params.se_availability_mean}  se_availability_sigma: {params.se_availability_sigma}  cable_k: {params.cable_disturb_k}")
     print(f"Timeline summary: {years_summary}")
     print(f"NPV summary (USD): {npv_summary}")
     print(f"Corr(years, npv): {corr:.6f}")

@@ -8,6 +8,12 @@
 
 ## 2. 产物解读
 
+## 2.1 缆绳扰动参数 (Cable Disturbance Factor)
+
+- 取值：k = 0.92
+- 作用方式：在每个年份的模拟中，太空电梯有效可用性按 `se_availability * k` 进行乘性削减，即 `se_delivered = planned_se_tpy * clamp(se_availability * derate_by_year * k)`。
+- 含义：缆绳扰动导致电梯全年可用运力整体下降，从而增加完成时间的尾部风险并降低 NPV 的分布重心。
+
 ### A. 联合概率分布图 (Joint Distribution Plot)
 - **文件**: `q2_mc_selftest_joint.png` (基准), `q2_search_selftest_knee_joint.png` (优化后)
 - **描述**: 展示了“项目完成年份”与“最终累计 NPV”之间的二元联合分布。
