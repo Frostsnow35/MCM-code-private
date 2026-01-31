@@ -444,6 +444,77 @@ def save_samples_csv(years: np.ndarray, npv: np.ndarray, out_csv_path: str) -> N
             writer.writerow([int(i), int(y[i]), float(c[i])])
 
 
+def save_tail_scatter_plot(years: np.ndarray, npv: np.ndarray, alpha: float, out_png_path: str) -> None:
+    _set_plot_style()
+    y = np.asarray(years, dtype=float)
+    c = np.asarray(npv, dtype=float) / 1e9
+    if y.size == 0 or c.size == 0:
+        raise ValueError("years/npv must be non-empty.")
+
+    p = float(alpha) * 100.0
+    y_p = float(np.percentile(y, p))
+    c_p = float(np.percentile(c, p))
+    tail = (y >= y_p) | (c >= c_p)
+
+    fig, ax = plt.subplots(figsize=(11.2, 7.0), constrained_layout=True)
+    ax.scatter(y[~tail], c[~tail], s=10, alpha=0.22, color="#A0A0A0", edgecolors="none")
+    ax.scatter(y[tail], c[tail], s=18, alpha=0.85, color="#E45756", edgecolors="none")
+    ax.axvline(y_p, color="#00D5FF", linewidth=1.4)
+    ax.axhline(c_p, color="#00D5FF", linewidth=1.4)
+    ax.set_xlabel("Project Duration (Years)")
+    ax.set_ylabel("NPV Cost (Billion USD)")
+    ax.set_title(f"Q2 Tail Scatter (alpha={float(alpha):.2f})")
+    ax.grid(True, alpha=0.25)
+
+    out_path = Path(out_png_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), dpi=200)
+    plt.close(fig)
+
+
+def save_conditional_cost_plot(years: np.ndarray, npv: np.ndarray, out_png_path: str) -> None:
+    _set_plot_style()
+    y = np.asarray(years, dtype=int)
+    c = np.asarray(npv, dtype=float) / 1e9
+    if y.size == 0 or c.size == 0:
+        raise ValueError("years/npv must be non-empty.")
+
+    unique_years = np.unique(y)
+    means = np.zeros(unique_years.size, dtype=float)
+    medians = np.zeros(unique_years.size, dtype=float)
+    p25 = np.zeros(unique_years.size, dtype=float)
+    p75 = np.zeros(unique_years.size, dtype=float)
+    counts = np.zeros(unique_years.size, dtype=int)
+
+    for i, yr in enumerate(unique_years):
+        mask = y == int(yr)
+        vals = c[mask]
+        counts[i] = int(np.sum(mask))
+        means[i] = float(np.mean(vals))
+        medians[i] = float(np.median(vals))
+        p25[i] = float(np.percentile(vals, 25.0))
+        p75[i] = float(np.percentile(vals, 75.0))
+
+    fig, ax = plt.subplots(figsize=(11.2, 7.0), constrained_layout=True)
+    ax.fill_between(unique_years.astype(float), p25, p75, color="#4C78A8", alpha=0.20, linewidth=0.0)
+    ax.plot(unique_years, means, color="#4C78A8", linewidth=2.0, label="Mean cost")
+    ax.plot(unique_years, medians, color="#F58518", linewidth=2.0, label="Median cost")
+    ax.set_xlabel("Project Duration (Years)")
+    ax.set_ylabel("NPV Cost (Billion USD)")
+    ax.set_title("Q2 Conditional Cost by Duration (IQR band)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="best")
+
+    ax2 = ax.twinx()
+    ax2.plot(unique_years, counts, color="#54A24B", linewidth=1.6, alpha=0.9)
+    ax2.set_ylabel("Count (trials per duration)")
+
+    out_path = Path(out_png_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_path), dpi=200)
+    plt.close(fig)
+
+
 def cvar(x: np.ndarray, alpha: float) -> float:
     if not (0.0 < float(alpha) < 1.0):
         raise ValueError("alpha must be in (0, 1).")
@@ -663,10 +734,14 @@ def main() -> int:
         out_joint = f"{args.out_prefix}_knee_joint.png"
         out_marg = f"{args.out_prefix}_knee_marginals.png"
         out_csv = f"{args.out_prefix}_knee_samples.csv"
+        out_tail = f"{args.out_prefix}_knee_tail_scatter.png"
+        out_cond = f"{args.out_prefix}_knee_conditional_cost.png"
 
         save_joint_plot(knee_years, knee_npv, float(knee_strategy.target_t_years), float(calculate_npv(float(knee_strategy.target_t_years))), out_joint)
         save_marginals(knee_years, knee_npv, out_marg)
         save_samples_csv(knee_years, knee_npv, out_csv)
+        save_tail_scatter_plot(knee_years, knee_npv, float(args.alpha), out_tail)
+        save_conditional_cost_plot(knee_years, knee_npv, out_cond)
 
         years_summary = _risk_summary(knee_years.astype(float))
         npv_summary = _risk_summary(knee_npv)
@@ -684,6 +759,8 @@ def main() -> int:
         print(f"Saved: {out_joint}")
         print(f"Saved: {out_marg}")
         print(f"Saved: {out_csv}")
+        print(f"Saved: {out_tail}")
+        print(f"Saved: {out_cond}")
         return 0
 
     result = run_monte_carlo_joint(
@@ -706,10 +783,14 @@ def main() -> int:
     out_joint = f"{args.out_prefix}_joint.png"
     out_marg = f"{args.out_prefix}_marginals.png"
     out_csv = f"{args.out_prefix}_samples.csv"
+    out_tail = f"{args.out_prefix}_tail_scatter.png"
+    out_cond = f"{args.out_prefix}_conditional_cost.png"
 
     save_joint_plot(years, npv, float(target_t), deterministic_npv, out_joint)
     save_marginals(years, npv, out_marg)
     save_samples_csv(years, npv, out_csv)
+    save_tail_scatter_plot(years, npv, float(args.alpha) if hasattr(args, "alpha") else 0.95, out_tail)
+    save_conditional_cost_plot(years, npv, out_cond)
 
     print("Q2 Monte Carlo completed.")
     print(f"Target T (years): {float(target_t):.6f}")
@@ -723,6 +804,8 @@ def main() -> int:
     print(f"Saved: {out_joint}")
     print(f"Saved: {out_marg}")
     print(f"Saved: {out_csv}")
+    print(f"Saved: {out_tail}")
+    print(f"Saved: {out_cond}")
     return 0
 
 
