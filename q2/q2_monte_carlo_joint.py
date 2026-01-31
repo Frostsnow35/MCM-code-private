@@ -77,6 +77,51 @@ def _compute_q1_optimal_t() -> float:
     return float(res.x)
 
 
+def _compute_q1_knee_t_from_csv(csv_path: str) -> Optional[float]:
+    p = Path(csv_path)
+    if not p.exists():
+        return None
+
+    ts: List[float] = []
+    cs: List[float] = []
+    with p.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None:
+            return None
+        if "T_years" not in reader.fieldnames or "NPV_cost_usd" not in reader.fieldnames:
+            return None
+        for row in reader:
+            try:
+                ts.append(float(row["T_years"]))
+                cs.append(float(row["NPV_cost_usd"]))
+            except Exception:
+                continue
+
+    if len(ts) < 3:
+        return None
+
+    order = np.argsort(np.asarray(ts, dtype=float))
+    ts_arr = np.asarray(ts, dtype=float)[order]
+    cs_arr = np.asarray(cs, dtype=float)[order]
+
+    t_min, t_max = float(ts_arr.min()), float(ts_arr.max())
+    c_min, c_max = float(cs_arr.min()), float(cs_arr.max())
+    if not (t_max > t_min and c_max > c_min):
+        return float(ts_arr[len(ts_arr) // 2])
+
+    x = (ts_arr - t_min) / (t_max - t_min)
+    y = (cs_arr - c_min) / (c_max - c_min)
+    ax, ay = float(x[0]), float(y[0])
+    bx, by = float(x[-1]), float(y[-1])
+    denom = float(np.hypot(bx - ax, by - ay))
+    if denom <= 0.0:
+        return float(ts_arr[len(ts_arr) // 2])
+
+    dist = np.abs((by - ay) * x - (bx - ax) * y + bx * ay - by * ax) / denom
+    k = int(np.argmax(dist))
+    return float(ts_arr[k])
+
+
 def _planned_annual_allocation(target_t_years: float, rocket_overbook_factor: float) -> Tuple[float, float, int]:
     if target_t_years <= 0:
         raise ValueError("target_t_years must be > 0.")
@@ -444,6 +489,37 @@ def save_samples_csv(years: np.ndarray, npv: np.ndarray, out_csv_path: str) -> N
             writer.writerow([int(i), int(y[i]), float(c[i])])
 
 
+def save_summary_csv(summary: Dict[str, Union[str, int, float]], out_csv_path: str) -> None:
+    out_path = Path(out_csv_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    keys = list(summary.keys())
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        writer.writerow({k: summary[k] for k in keys})
+
+
+def prune_artifacts_in_dir(dir_path: str, keep_filenames: List[str]) -> int:
+    d = Path(dir_path)
+    if not d.exists():
+        return 0
+    keep = set(str(Path(x).name) for x in keep_filenames)
+    removed = 0
+    for p in d.iterdir():
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in {".png", ".csv"}:
+            continue
+        if p.name in keep:
+            continue
+        try:
+            p.unlink(missing_ok=True)
+            removed += 1
+        except Exception:
+            continue
+    return int(removed)
+
+
 def save_tail_scatter_plot(years: np.ndarray, npv: np.ndarray, alpha: float, out_png_path: str) -> None:
     _set_plot_style()
     y = np.asarray(years, dtype=float)
@@ -625,6 +701,179 @@ def evaluate_strategy_tail_risks(
     }
 
 
+def estimate_mean_multiplier_from_csv(csv_path: str) -> float:
+    p = Path(csv_path)
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    values: List[float] = []
+    with p.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None:
+            raise ValueError("CSV has no header.")
+        if "multiplier" not in reader.fieldnames:
+            raise ValueError("CSV must contain header: multiplier")
+        for row in reader:
+            try:
+                values.append(float(row["multiplier"]))
+            except Exception:
+                continue
+    if not values:
+        raise ValueError("No valid multiplier values found in CSV.")
+    return float(np.mean(np.asarray(values, dtype=float)))
+
+
+def _build_sensitivity_levels(base: float, deltas: List[float], low: float, high: float) -> List[float]:
+    levels = [_clamp(float(base + d), float(low), float(high)) for d in deltas]
+    levels.append(_clamp(float(base), float(low), float(high)))
+    levels = sorted(set([float(x) for x in levels]))
+    return levels
+
+
+def run_fixed_strategy_sensitivity(
+    strategy: Q2Strategy,
+    params: Q2StochasticParams,
+    max_years: int,
+    alpha: float,
+    trials: int,
+    seed: int,
+    out_csv_path: str,
+    out_png_path: str,
+    se_derate_by_year: Optional[Dict[int, float]] = None,
+) -> dict:
+    plan = {
+        "strategy_t_years": float(strategy.target_t_years),
+        "strategy_overbook": float(strategy.rocket_overbook_factor),
+        "alpha": float(alpha),
+        "trials": int(trials),
+        "seed": int(seed),
+    }
+
+    grids: List[Tuple[str, List[Tuple[str, float, Q2StochasticParams]]]] = []
+
+    grids.append(
+        (
+            "p_go",
+            [
+                (f"{v:.3f}", float(v), Q2StochasticParams(v, params.p_success, params.se_availability_mean, params.se_availability_sigma, params.scrub_cost_factor, params.cable_disturb_k))
+                for v in _build_sensitivity_levels(params.p_go, deltas=[-0.10, -0.05, 0.05, 0.10], low=0.0, high=1.0)
+            ],
+        )
+    )
+    grids.append(
+        (
+            "p_success",
+            [
+                (f"{v:.3f}", float(v), Q2StochasticParams(params.p_go, v, params.se_availability_mean, params.se_availability_sigma, params.scrub_cost_factor, params.cable_disturb_k))
+                for v in _build_sensitivity_levels(params.p_success, deltas=[-0.02, -0.01, 0.01, 0.02], low=0.0, high=1.0)
+            ],
+        )
+    )
+    grids.append(
+        (
+            "cable_k",
+            [
+                (f"{v:.3f}", float(v), Q2StochasticParams(params.p_go, params.p_success, params.se_availability_mean, params.se_availability_sigma, params.scrub_cost_factor, v))
+                for v in _build_sensitivity_levels(params.cable_disturb_k, deltas=[-0.06, -0.03, 0.03, 0.06], low=0.0, high=1.0)
+            ],
+        )
+    )
+    grids.append(
+        (
+            "se_availability_mean",
+            [
+                (f"{v:.3f}", float(v), Q2StochasticParams(params.p_go, params.p_success, v, params.se_availability_sigma, params.scrub_cost_factor, params.cable_disturb_k))
+                for v in _build_sensitivity_levels(params.se_availability_mean, deltas=[-0.03, -0.01, 0.01, 0.03], low=0.0, high=1.0)
+            ],
+        )
+    )
+    grids.append(
+        (
+            "se_availability_sigma",
+            [
+                (f"{v:.4f}", float(v), Q2StochasticParams(params.p_go, params.p_success, params.se_availability_mean, v, params.scrub_cost_factor, params.cable_disturb_k))
+                for v in sorted(set([max(0.0, params.se_availability_sigma * s) for s in [0.5, 0.8, 1.0, 1.2, 1.5]]))
+            ],
+        )
+    )
+
+    rows: List[dict] = []
+    series_time_cvar: Dict[str, List[Tuple[float, float]]] = {}
+    series_cost_cvar: Dict[str, List[Tuple[float, float]]] = {}
+
+    for param_name, variants in grids:
+        series_time_cvar[param_name] = []
+        series_cost_cvar[param_name] = []
+        for label, numeric_level, pset in variants:
+            metrics = evaluate_strategy_tail_risks(
+                strategy=strategy,
+                trials=int(trials),
+                seed=int(seed) + int(abs(hash((param_name, label))) % 100000),
+                params=pset,
+                max_years=int(max_years),
+                alpha=float(alpha),
+                se_derate_by_year=se_derate_by_year,
+            )
+            row = {
+                "param": str(param_name),
+                "level_label": str(label),
+                "level_value": float(numeric_level),
+                "p_go": float(pset.p_go),
+                "p_success": float(pset.p_success),
+                "se_availability_mean": float(pset.se_availability_mean),
+                "se_availability_sigma": float(pset.se_availability_sigma),
+                "cable_k": float(pset.cable_disturb_k),
+                "strategy_t_years": float(strategy.target_t_years),
+                "strategy_overbook_factor": float(strategy.rocket_overbook_factor),
+                "time_mean": float(metrics["time_mean"]),
+                "time_p95": float(metrics["time_p95"]),
+                "time_cvar": float(metrics["time_cvar"]),
+                "cost_mean_usd": float(metrics["cost_mean"]),
+                "cost_p95_usd": float(metrics["cost_p95"]),
+                "cost_cvar_usd": float(metrics["cost_cvar"]),
+            }
+            rows.append(row)
+            series_time_cvar[param_name].append((float(numeric_level), float(metrics["time_cvar"])))
+            series_cost_cvar[param_name].append((float(numeric_level), float(metrics["cost_cvar"]) / 1e9))
+
+    out_path = Path(out_csv_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = list(rows[0].keys()) if rows else []
+    with out_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r)
+
+    _set_plot_style()
+    fig, axes = plt.subplots(2, 3, figsize=(16.5, 8.2), constrained_layout=True)
+    axes = axes.ravel()
+    plot_params = ["p_go", "p_success", "cable_k", "se_availability_mean", "se_availability_sigma"]
+    for i, pn in enumerate(plot_params):
+        ax = axes[i]
+        t_series = sorted(series_time_cvar[pn], key=lambda x: x[0])
+        c_series = sorted(series_cost_cvar[pn], key=lambda x: x[0])
+        ax2 = ax.twinx()
+        ax.plot([x for x, _ in t_series], [y for _, y in t_series], color="#4C78A8", linewidth=2.0, marker="o", markersize=4)
+        ax2.plot([x for x, _ in c_series], [y for _, y in c_series], color="#F58518", linewidth=2.0, marker="s", markersize=4)
+        ax.set_title(pn)
+        ax.set_xlabel("Level")
+        ax.set_ylabel("Time CVaR (years)", color="#4C78A8")
+        ax2.set_ylabel("Cost CVaR (B USD)", color="#F58518")
+        ax.grid(True, alpha=0.25)
+    axes[-1].axis("off")
+
+    out_png = Path(out_png_path)
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.suptitle(f"Fixed-Strategy Sensitivity (alpha={float(alpha):.2f}, trials={int(trials)})")
+    fig.savefig(str(out_png), dpi=200)
+    plt.close(fig)
+
+    plan["rows"] = int(len(rows))
+    plan["saved_csv"] = str(out_csv_path)
+    plan["saved_png"] = str(out_png_path)
+    return plan
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=42)
@@ -632,6 +881,8 @@ def main() -> int:
     parser.add_argument("--max-years", type=int, default=300)
 
     parser.add_argument("--target-t", type=float, default=None)
+    parser.add_argument("--use-q1-knee", action="store_true")
+    parser.add_argument("--q1-pareto-csv", type=str, default="workspace/q1_nsga2_pareto.csv")
     parser.add_argument("--use-q1-opt", action="store_true")
     parser.add_argument("--rocket-overbook-factor", type=float, default=1.0)
 
@@ -651,18 +902,42 @@ def main() -> int:
     parser.add_argument("--rocket-overbook-min", type=float, default=1.0)
     parser.add_argument("--rocket-overbook-max", type=float, default=1.6)
     parser.add_argument("--knee-trials", type=int, default=2000)
+    parser.add_argument("--t-search-band", type=float, default=0.15)
+    parser.add_argument("--combo-only", action="store_true")
+    parser.add_argument("--save-tail-scatter", action="store_true")
+
+    parser.add_argument("--run-sensitivity", action="store_true")
+    parser.add_argument("--sensitivity-trials", type=int, default=1200)
+    parser.add_argument("--sensitivity-seed", type=int, default=2026)
+    parser.add_argument("--sensitivity-out-prefix", type=str, default=None)
+
+    parser.add_argument("--estimate-k-csv", type=str, default=None)
 
     parser.add_argument("--out-prefix", type=str, default="workspace/q2_mc")
+    parser.add_argument("--final-only", action="store_true")
+    parser.add_argument("--final-out-dir", type=str, default="q2")
+    parser.add_argument("--prune-final-out-dir", action="store_true")
+    parser.add_argument("--write-summary", action="store_true")
     args = parser.parse_args()
+
+    if args.estimate_k_csv is not None:
+        k_hat = estimate_mean_multiplier_from_csv(str(args.estimate_k_csv))
+        print(f"Estimated mean multiplier (k-like): {float(k_hat):.6f}")
+        return 0
 
     se_derate_by_year = load_yearly_multiplier_csv(args.se_derate_csv)
 
-    if bool(args.use_q1_opt):
+    if args.target_t is not None:
+        target_t = float(args.target_t)
+    elif bool(args.use_q1_knee):
+        knee_t = _compute_q1_knee_t_from_csv(str(args.q1_pareto_csv))
+        if knee_t is None:
+            raise ValueError("Q1 knee not available. Provide --target-t or ensure q1 pareto csv exists.")
+        target_t = float(knee_t)
+    elif bool(args.use_q1_opt):
         target_t = _compute_q1_optimal_t()
     else:
-        if args.target_t is None:
-            raise ValueError("Provide --target-t or use --use-q1-opt.")
-        target_t = float(args.target_t)
+        raise ValueError("Provide --target-t, or use --use-q1-knee / --use-q1-opt.")
 
     params = Q2StochasticParams(
         p_go=_clamp(float(args.p_go), 0.0, 1.0),
@@ -677,16 +952,34 @@ def main() -> int:
     if not np.isfinite(deterministic_npv):
         raise RuntimeError("Deterministic NPV is not finite under given target_t.")
 
+    planned_se_tpy, planned_rocket_tpy, planned_flights = _planned_annual_allocation(
+        float(target_t),
+        _clamp(float(args.rocket_overbook_factor), 0.1, 10.0),
+    )
+    if bool(args.combo_only) and (float(planned_rocket_tpy) <= 0.0 or int(planned_flights) <= 0):
+        raise ValueError("Combo-only mode requires a positive rocket allocation. Reduce target_t or disable --combo-only.")
+
+    if bool(args.final_only):
+        args.run_strategy_search = True
+
     if bool(args.run_strategy_search):
         rng = np.random.default_rng(int(args.seed))
-        t_min = TOTAL_MASS_GOAL / (SE_CAPACITY_TOTAL + ROCKET_CAPACITY_YEARLY)
-        t_max = TOTAL_MASS_GOAL / SE_CAPACITY_TOTAL
+        t_min = float(TOTAL_MASS_GOAL / (SE_CAPACITY_TOTAL + ROCKET_CAPACITY_YEARLY))
+        t_max = float(TOTAL_MASS_GOAL / SE_CAPACITY_TOTAL)
+        band = float(max(0.0, float(args.t_search_band)))
+        t_low = float(max(t_min, float(target_t) * (1.0 - band)))
+        t_high = float(min(t_max, float(target_t) * (1.0 + band)))
+        if bool(args.combo_only):
+            t_high = float(min(t_high, t_max - 1e-6))
+        if not (t_high > t_low):
+            t_low = float(t_min)
+            t_high = float(t_max - 1e-6) if bool(args.combo_only) else float(t_max)
 
         strategies: List[Q2Strategy] = []
         strategies.append(Q2Strategy(target_t_years=float(target_t), rocket_overbook_factor=_clamp(float(args.rocket_overbook_factor), 0.1, 10.0)))
 
         for _ in range(int(args.strategy_count)):
-            t = float(rng.uniform(float(t_min), float(t_max)))
+            t = float(rng.uniform(float(t_low), float(t_high)))
             ob = float(rng.uniform(float(args.rocket_overbook_min), float(args.rocket_overbook_max)))
             strategies.append(Q2Strategy(target_t_years=float(t), rocket_overbook_factor=float(ob)))
 
@@ -715,7 +1008,12 @@ def main() -> int:
         knee_global = int(pareto_idx[knee_idx])
         knee_strategy = strategies[knee_global]
 
-        out_pareto = f"{args.out_prefix}_strategy_pareto.png"
+        if bool(args.final_only):
+            out_dir = Path(str(args.final_out_dir))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_pareto = str(out_dir / "final_strategy_pareto.png")
+        else:
+            out_pareto = f"{args.out_prefix}_strategy_pareto.png"
         save_strategy_pareto_plot(time_risk, cost_risk, strategies, pareto_mask, knee_global, out_pareto)
 
         knee_res = run_monte_carlo_joint(
@@ -731,36 +1029,106 @@ def main() -> int:
         knee_years = knee_res["years"]
         knee_npv = knee_res["npv"]
 
-        out_joint = f"{args.out_prefix}_knee_joint.png"
-        out_marg = f"{args.out_prefix}_knee_marginals.png"
-        out_csv = f"{args.out_prefix}_knee_samples.csv"
-        out_tail = f"{args.out_prefix}_knee_tail_scatter.png"
-        out_cond = f"{args.out_prefix}_knee_conditional_cost.png"
+        if bool(args.final_only):
+            out_joint = str(out_dir / "final_strategy_joint.png")
+            out_marg = str(out_dir / "final_strategy_marginals.png")
+            out_summary_csv = str(out_dir / "summary.csv") if bool(args.write_summary) else None
+        else:
+            out_joint = f"{args.out_prefix}_knee_joint.png"
+            out_marg = f"{args.out_prefix}_knee_marginals.png"
+            out_csv = f"{args.out_prefix}_knee_samples.csv"
+            out_cond = f"{args.out_prefix}_knee_conditional_cost.png"
 
         save_joint_plot(knee_years, knee_npv, float(knee_strategy.target_t_years), float(calculate_npv(float(knee_strategy.target_t_years))), out_joint)
         save_marginals(knee_years, knee_npv, out_marg)
-        save_samples_csv(knee_years, knee_npv, out_csv)
-        save_tail_scatter_plot(knee_years, knee_npv, float(args.alpha), out_tail)
-        save_conditional_cost_plot(knee_years, knee_npv, out_cond)
+        if not bool(args.final_only):
+            save_samples_csv(knee_years, knee_npv, out_csv)
+            if bool(args.save_tail_scatter):
+                out_tail = f"{args.out_prefix}_knee_tail_scatter.png"
+                save_tail_scatter_plot(knee_years, knee_npv, float(args.alpha), out_tail)
+            save_conditional_cost_plot(knee_years, knee_npv, out_cond)
 
         years_summary = _risk_summary(knee_years.astype(float))
         npv_summary = _risk_summary(knee_npv)
         corr = float(np.corrcoef(knee_years.astype(float), knee_npv.astype(float))[0, 1]) if len(knee_years) > 1 else float("nan")
 
-        print("Q2 Robust Strategy Search completed.")
-        print(f"Baseline (from Q1-opt or given): T={float(target_t):.6f}y  overbook={float(args.rocket_overbook_factor):.3f}")
-        print(f"Knee Strategy: T={float(knee_strategy.target_t_years):.6f}y  overbook={float(knee_strategy.rocket_overbook_factor):.3f}")
-        print(f"Tail alpha: {float(args.alpha):.3f}  Trials per strategy: {int(args.trials_per_strategy)}  Knee trials: {int(args.knee_trials)}")
-        print(f"p_go: {params.p_go}  p_success: {params.p_success}  se_availability_mean: {params.se_availability_mean}  se_availability_sigma: {params.se_availability_sigma}  cable_k: {params.cable_disturb_k}")
-        print(f"Timeline summary: {years_summary}")
-        print(f"NPV summary (USD): {npv_summary}")
-        print(f"Corr(years, npv): {corr:.6f}")
-        print(f"Saved: {out_pareto}")
-        print(f"Saved: {out_joint}")
-        print(f"Saved: {out_marg}")
-        print(f"Saved: {out_csv}")
-        print(f"Saved: {out_tail}")
-        print(f"Saved: {out_cond}")
+        if bool(args.final_only):
+            keep_files = [out_pareto, out_joint, out_marg]
+            if bool(args.write_summary) and out_summary_csv is not None:
+                summary_row: Dict[str, Union[str, int, float]] = {
+                    "baseline_t_years": float(target_t),
+                    "baseline_overbook_factor": float(args.rocket_overbook_factor),
+                    "final_t_years": float(knee_strategy.target_t_years),
+                    "final_overbook_factor": float(knee_strategy.rocket_overbook_factor),
+                    "planned_se_tpy": float(_planned_annual_allocation(float(knee_strategy.target_t_years), float(knee_strategy.rocket_overbook_factor))[0]),
+                    "planned_flights_per_year": int(_planned_annual_allocation(float(knee_strategy.target_t_years), float(knee_strategy.rocket_overbook_factor))[2]),
+                    "alpha": float(args.alpha),
+                    "trials_per_strategy": int(args.trials_per_strategy),
+                    "knee_trials": int(args.knee_trials),
+                    "p_go": float(params.p_go),
+                    "p_success": float(params.p_success),
+                    "se_availability_mean": float(params.se_availability_mean),
+                    "se_availability_sigma": float(params.se_availability_sigma),
+                    "scrub_cost_factor": float(params.scrub_cost_factor),
+                    "cable_k": float(params.cable_disturb_k),
+                    "time_mean_years": float(years_summary["mean"]),
+                    "time_std_years": float(years_summary["std"]),
+                    "time_p90_years": float(years_summary["p90"]),
+                    "time_p95_years": float(years_summary["p95"]),
+                    "time_cvar_years": float(cvar(np.asarray(knee_years, dtype=float), float(args.alpha))),
+                    "cost_mean_usd": float(npv_summary["mean"]),
+                    "cost_std_usd": float(npv_summary["std"]),
+                    "cost_p90_usd": float(npv_summary["p90"]),
+                    "cost_p95_usd": float(npv_summary["p95"]),
+                    "cost_cvar_usd": float(cvar(np.asarray(knee_npv, dtype=float), float(args.alpha))),
+                    "corr_years_cost": float(corr),
+                }
+                save_summary_csv(summary_row, out_summary_csv)
+                keep_files.append(out_summary_csv)
+            if bool(args.prune_final_out_dir):
+                removed = prune_artifacts_in_dir(str(out_dir), keep_filenames=keep_files)
+                print(f"Pruned artifacts in {str(out_dir)}: removed={int(removed)}")
+            print("Q2 Final artifacts generated.")
+            print(f"Saved: {out_pareto}")
+            print(f"Saved: {out_joint}")
+            print(f"Saved: {out_marg}")
+            if bool(args.write_summary) and out_summary_csv is not None:
+                print(f"Saved: {out_summary_csv}")
+        else:
+            print("Q2 Robust Strategy Search completed.")
+            print(f"Baseline (from Q1-opt or given): T={float(target_t):.6f}y  overbook={float(args.rocket_overbook_factor):.3f}")
+            print(f"Knee Strategy: T={float(knee_strategy.target_t_years):.6f}y  overbook={float(knee_strategy.rocket_overbook_factor):.3f}")
+            print(f"Tail alpha: {float(args.alpha):.3f}  Trials per strategy: {int(args.trials_per_strategy)}  Knee trials: {int(args.knee_trials)}")
+            print(f"p_go: {params.p_go}  p_success: {params.p_success}  se_availability_mean: {params.se_availability_mean}  se_availability_sigma: {params.se_availability_sigma}  cable_k: {params.cable_disturb_k}")
+            print(f"Timeline summary: {years_summary}")
+            print(f"NPV summary (USD): {npv_summary}")
+            print(f"Corr(years, npv): {corr:.6f}")
+            print(f"Saved: {out_pareto}")
+            print(f"Saved: {out_joint}")
+            print(f"Saved: {out_marg}")
+            print(f"Saved: {out_csv}")
+            if bool(args.save_tail_scatter):
+                print(f"Saved: {out_tail}")
+            print(f"Saved: {out_cond}")
+
+        if bool(args.run_sensitivity):
+            sens_prefix = str(args.sensitivity_out_prefix) if args.sensitivity_out_prefix is not None else f"{args.out_prefix}_knee"
+            sens_csv = f"{sens_prefix}_sensitivity.csv"
+            sens_png = f"{sens_prefix}_sensitivity.png"
+            sens_plan = run_fixed_strategy_sensitivity(
+                strategy=Q2Strategy(float(knee_strategy.target_t_years), float(knee_strategy.rocket_overbook_factor)),
+                params=params,
+                max_years=int(args.max_years),
+                alpha=float(args.alpha),
+                trials=int(args.sensitivity_trials),
+                seed=int(args.sensitivity_seed),
+                out_csv_path=sens_csv,
+                out_png_path=sens_png,
+                se_derate_by_year=se_derate_by_year,
+            )
+            print(f"Sensitivity rows: {int(sens_plan['rows'])}")
+            print(f"Saved: {sens_plan['saved_csv']}")
+            print(f"Saved: {sens_plan['saved_png']}")
         return 0
 
     result = run_monte_carlo_joint(
@@ -789,7 +1157,9 @@ def main() -> int:
     save_joint_plot(years, npv, float(target_t), deterministic_npv, out_joint)
     save_marginals(years, npv, out_marg)
     save_samples_csv(years, npv, out_csv)
-    save_tail_scatter_plot(years, npv, float(args.alpha) if hasattr(args, "alpha") else 0.95, out_tail)
+    if bool(args.save_tail_scatter):
+        out_tail = f"{args.out_prefix}_tail_scatter.png"
+        save_tail_scatter_plot(years, npv, float(args.alpha) if hasattr(args, "alpha") else 0.95, out_tail)
     save_conditional_cost_plot(years, npv, out_cond)
 
     print("Q2 Monte Carlo completed.")
@@ -804,8 +1174,28 @@ def main() -> int:
     print(f"Saved: {out_joint}")
     print(f"Saved: {out_marg}")
     print(f"Saved: {out_csv}")
-    print(f"Saved: {out_tail}")
+    if bool(args.save_tail_scatter):
+        print(f"Saved: {out_tail}")
     print(f"Saved: {out_cond}")
+
+    if bool(args.run_sensitivity):
+        sens_prefix = str(args.sensitivity_out_prefix) if args.sensitivity_out_prefix is not None else str(args.out_prefix)
+        sens_csv = f"{sens_prefix}_sensitivity.csv"
+        sens_png = f"{sens_prefix}_sensitivity.png"
+        sens_plan = run_fixed_strategy_sensitivity(
+            strategy=Q2Strategy(float(target_t), float(args.rocket_overbook_factor)),
+            params=params,
+            max_years=int(args.max_years),
+            alpha=float(args.alpha) if hasattr(args, "alpha") else 0.95,
+            trials=int(args.sensitivity_trials),
+            seed=int(args.sensitivity_seed),
+            out_csv_path=sens_csv,
+            out_png_path=sens_png,
+            se_derate_by_year=se_derate_by_year,
+        )
+        print(f"Sensitivity rows: {int(sens_plan['rows'])}")
+        print(f"Saved: {sens_plan['saved_csv']}")
+        print(f"Saved: {sens_plan['saved_png']}")
     return 0
 
 
